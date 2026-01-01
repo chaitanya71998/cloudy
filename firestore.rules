@@ -1,0 +1,68 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper function to check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Helper function to check if user owns the resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Users collection
+    match /users/{userId} {
+      // Users can read their own data
+      allow read: if isOwner(userId);
+      
+      // Users can create their own document
+      allow create: if isOwner(userId) && 
+                       request.resource.data.keys().hasAll(['name', 'email', 'plan', 'totalStorage', 'usedStorage', 'createdAt']) &&
+                       request.resource.data.plan is string &&
+                       request.resource.data.totalStorage is int &&
+                       request.resource.data.usedStorage is int;
+      
+      // Users can update their own document (with restrictions)
+      allow update: if isOwner(userId) && 
+                       (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email', 'plan', 'totalStorage']));
+    }
+
+    // Files collection
+    match /files/{fileId} {
+      // Users can read their own files
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      
+      // Users can create files for themselves
+      allow create: if isAuthenticated() && 
+                       request.resource.data.userId == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['userId', 'fileName', 'fileType', 'fileSize', 's3Key', 'createdAt']);
+      
+      // Users can delete their own files
+      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      
+      // Files cannot be updated (immutable)
+      allow update: if false;
+    }
+
+    // Folders collection
+    match /folders/{folderId} {
+      // Users can read their own folders
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      
+      // Users can create folders for themselves
+      allow create: if isAuthenticated() && 
+                       request.resource.data.userId == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['userId', 'name', 'parentFolderId', 'createdAt']);
+      
+      // Users can update their own folders (only name)
+      allow update: if isAuthenticated() && 
+                       resource.data.userId == request.auth.uid &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']);
+      
+      // Users can delete their own folders
+      allow delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+  }
+}
+
