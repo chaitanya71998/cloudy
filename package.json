@@ -34,7 +34,6 @@
     "@react-native-firebase/firestore": "^18.6.1",
     "@react-native-firebase/functions": "^18.6.1",
     "@react-native-google-signin/google-signin": "^10.1.0",
-    "aws-sdk": "^2.1490.0",
     "axios": "^1.6.2"
   },
   "devDependencies": {
