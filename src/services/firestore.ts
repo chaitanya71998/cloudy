@@ -129,6 +129,8 @@ export const FirestoreService = {
   },
 
   async deleteFolder(folderId: string, userId: string) {
+    // Deleting the folder document triggers the `onFolderDeleted` Cloud Function
+    // which handles the recursive deletion of all contents.
     const folder = await firestore().collection('folders').doc(folderId).get();
     if (!folder.exists || folder.data()?.userId !== userId) {
       throw new Error('Folder not found or unauthorized');
