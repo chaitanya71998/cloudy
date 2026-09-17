@@ -243,6 +243,103 @@ exports.onFileCreated = functions.firestore
   });
 
 /**
+ * Scalably delete folder contents when a folder is deleted.
+ * This function is designed to be triggered recursively. When a folder is deleted,
+ * it deletes its immediate children (files and subfolders). Deleting the subfolders
+ * will trigger this function again for them, creating a cascading delete effect.
+ */
+exports.onFolderDeleted = functions.runWith({
+  timeoutSeconds: 300, // Allow more time for larger folders
+  memory: '512MB',
+}).firestore
+  .document('folders/{folderId}')
+  .onDelete(async (snap, context) => {
+    const { folderId } = context.params;
+    const deletedFolderData = snap.data();
+    const userId = deletedFolderData.userId;
+
+    if (!userId) {
+      console.log('No userId found on deleted folder, exiting.');
+      return null;
+    }
+
+    const db = admin.firestore();
+    const BATCH_LIMIT = 400; // Stay safely under the 500-operation limit
+
+    try {
+      // 1. Delete all files within the folder in batches
+      const filesQuery = db
+        .collection('files')
+        .where('userId', '==', userId)
+        .where('folderId', '==', folderId);
+
+      let filesDeleted = 0;
+      do {
+        const batchSnapshot = await filesQuery.limit(BATCH_LIMIT).get();
+        if (batchSnapshot.empty) {
+          break;
+        }
+
+        const firestoreBatch = db.batch();
+        const s3KeysToDelete = [];
+
+        batchSnapshot.forEach(doc => {
+          const fileData = doc.data();
+          if (fileData.s3Key) {
+            s3KeysToDelete.push({ Key: fileData.s3Key });
+          }
+          firestoreBatch.delete(doc.ref);
+        });
+
+        // Delete files from S3
+        if (s3KeysToDelete.length > 0) {
+          await s3.deleteObjects({
+            Bucket: BUCKET_NAME,
+            Delete: { Objects: s3KeysToDelete },
+          }).promise();
+        }
+
+        // Delete file documents from Firestore
+        await firestoreBatch.commit();
+
+        filesDeleted = batchSnapshot.size;
+      } while (filesDeleted >= BATCH_LIMIT);
+
+      console.log(`Deleted all files in folder ${folderId}.`);
+
+      // 2. Delete all subfolders within the folder in batches
+      // This will trigger this function recursively for each subfolder.
+      const foldersQuery = db
+        .collection('folders')
+        .where('userId', '==', userId)
+        .where('parentFolderId', '==', folderId);
+
+      let foldersDeleted = 0;
+      do {
+        const batchSnapshot = await foldersQuery.limit(BATCH_LIMIT).get();
+        if (batchSnapshot.empty) {
+          break;
+        }
+
+        const firestoreBatch = db.batch();
+        batchSnapshot.forEach(doc => {
+          firestoreBatch.delete(doc.ref);
+        });
+
+        await firestoreBatch.commit();
+        foldersDeleted = batchSnapshot.size;
+      } while (foldersDeleted >= BATCH_LIMIT);
+
+      console.log(`Triggered deletion for all subfolders in folder ${folderId}.`);
+
+    } catch (error) {
+      console.error(`Error cleaning up folder ${folderId}:`, error);
+    }
+
+    return null;
+  });
+
+/**
  * Update user storage when file is deleted
  */
 exports.onFileDeleted = functions.firestore
