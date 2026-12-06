@@ -1,17 +1,11 @@
 const functions = require('firebase-functions');
 const admin = require('firebase-admin');
-const AWS = require('aws-sdk');
-
 admin.initializeApp();
 
-// Configure AWS S3
-const s3 = new AWS.S3({
-  accessKeyId: functions.config().aws.access_key_id,
-  secretAccessKey: functions.config().aws.secret_access_key,
-  region: functions.config().aws.region,
-});
-
-const BUCKET_NAME = functions.config().aws.bucket_name;
+// Use Firebase / Google Cloud Storage via the Admin SDK
+// Optionally set a bucket name in functions config as `gcp.bucket_name`.
+const BUCKET_NAME = (functions.config() && functions.config().gcp && functions.config().gcp.bucket_name) || null;
+const getBucket = () => (BUCKET_NAME ? admin.storage().bucket(BUCKET_NAME) : admin.storage().bucket());
 const SIGNED_URL_EXPIRATION = 3600; // 1 hour
 
 /**
@@ -54,32 +48,32 @@ exports.getUploadUrl = functions.https.onCall(async (data, context) => {
     );
   }
 
-  // Generate S3 key
+  // Generate storage path (kept in Firestore as `s3Key` for compatibility)
   const timestamp = Date.now();
   const sanitizedFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const s3Key = `users/${userId}/${folderId || 'root'}/${timestamp}_${sanitizedFileName}`;
 
-  // Generate presigned URL for upload
-  const params = {
-    Bucket: BUCKET_NAME,
-    Key: s3Key,
-    ContentType: fileType,
-    Expires: SIGNED_URL_EXPIRATION,
-  };
-
+  // Generate signed URL for upload using Google Cloud Storage (v4 signed URL)
   try {
-    const uploadUrl = s3.getSignedUrl('putObject', params);
+    const bucket = getBucket();
+    const fileRef = bucket.file(s3Key);
+    const expires = Date.now() + SIGNED_URL_EXPIRATION * 1000;
+    const options = {
+      version: 'v4',
+      action: 'write',
+      expires,
+      contentType: fileType,
+    };
+
+    const [uploadUrl] = await fileRef.getSignedUrl(options);
 
     return {
       uploadUrl,
       s3Key,
     };
   } catch (error) {
-    console.error('Error generating upload URL:', error);
-    throw new functions.https.HttpsError(
-      'internal',
-      'Failed to generate upload URL',
-    );
+    console.error('Error generating upload URL (GCS):', error);
+    throw new functions.https.HttpsError('internal', 'Failed to generate upload URL');
   }
 });
 
@@ -122,25 +116,22 @@ exports.getDownloadUrl = functions.https.onCall(async (data, context) => {
     );
   }
 
-  // Generate presigned URL for download
-  const params = {
-    Bucket: BUCKET_NAME,
-    Key: s3Key,
-    Expires: SIGNED_URL_EXPIRATION,
-  };
-
+  // Generate signed URL for download using Google Cloud Storage
   try {
-    const downloadUrl = s3.getSignedUrl('getObject', params);
-
-    return {
-      downloadUrl,
+    const bucket = getBucket();
+    const fileRef = bucket.file(s3Key);
+    const expires = Date.now() + SIGNED_URL_EXPIRATION * 1000;
+    const options = {
+      version: 'v4',
+      action: 'read',
+      expires,
     };
+    const [downloadUrl] = await fileRef.getSignedUrl(options);
+
+    return {downloadUrl};
   } catch (error) {
-    console.error('Error generating download URL:', error);
-    throw new functions.https.HttpsError(
-      'internal',
-      'Failed to generate download URL',
-    );
+    console.error('Error generating download URL (GCS):', error);
+    throw new functions.https.HttpsError('internal', 'Failed to generate download URL');
   }
 });
 
@@ -186,30 +177,23 @@ exports.deleteFile = functions.https.onCall(async (data, context) => {
   const fileData = filesSnapshot.docs[0].data();
   const fileSize = fileData.fileSize || 0;
 
-  // Delete from S3
+  // Delete from Google Cloud Storage
   try {
-    await s3
-      .deleteObject({
-        Bucket: BUCKET_NAME,
-        Key: s3Key,
-      })
-      .promise();
+    const bucket = getBucket();
+    const fileRef = bucket.file(s3Key);
+    await fileRef.delete();
 
     // Update user storage
     const userDoc = await admin.firestore().collection('users').doc(userId).get();
     if (userDoc.exists) {
       const userData = userDoc.data();
       const newUsedStorage = Math.max(0, (userData.usedStorage || 0) - fileSize);
-      await admin
-        .firestore()
-        .collection('users')
-        .doc(userId)
-        .update({usedStorage: newUsedStorage});
+      await admin.firestore().collection('users').doc(userId).update({usedStorage: newUsedStorage});
     }
 
     return {success: true};
   } catch (error) {
-    console.error('Error deleting file:', error);
+    console.error('Error deleting file (GCS):', error);
     throw new functions.https.HttpsError('internal', 'Failed to delete file');
   }
 });
